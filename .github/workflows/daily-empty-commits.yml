@@ -2,8 +2,19 @@ name: Daily empty commits
 
 on:
   schedule:
+    # Several slots per day: GitHub delays or drops scheduled runs, so a
+    # missed slot is covered by the next one. The job skips itself when a
+    # commit already exists for today (UTC).
     - cron: "12 3 * * *"
+    - cron: "12 9 * * *"
+    - cron: "12 15 * * *"
+    - cron: "12 21 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Commit even if there is already a commit today"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -16,7 +27,26 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Skip if a commit already exists today
+        id: today
+        shell: bash
+        env:
+          TZ: UTC
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          today="$(date -u +%Y-%m-%d)"
+          last="$(git log -1 --format=%cd --date=format-local:%Y-%m-%d)"
+          echo "Today (UTC): ${today}. Last commit: ${last}."
+          if [[ "${FORCE}" != "true" && "${last}" == "${today}" ]]; then
+            echo "A commit already exists for today, skipping."
+            echo "needed=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "needed=true" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Create weighted random empty commits
+        if: steps.today.outputs.needed == 'true'
         shell: bash
         env:
           COMMIT_SIGNING_KEY: ${{ secrets.COMMIT_SIGNING_KEY }}
@@ -80,4 +110,12 @@ jobs:
             git commit --allow-empty -m "${message}"
           done
 
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          for attempt in 1 2 3 4 5; do
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed, retrying."
+            sleep $((attempt * 10))
+          done
+          echo "::error::Push failed after 5 attempts."
+          exit 1
